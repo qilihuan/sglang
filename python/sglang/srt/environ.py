@@ -1319,6 +1319,12 @@ class Envs:
     SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR = EnvInt(0)
     SGLANG_AMD_FLYDSL_MEGA_QUANT = EnvStr("")
     SGLANG_AITER_MEGA_RANK_SYNC = EnvBool(False)
+    # Debug: assert (MIN/MAX all-reduce) that every EP rank picks the same MegaMoE
+    # route (max_tokens) on eager calls, and log route counts.
+    SGLANG_AMD_MEGA_ROUTE_CHECK = EnvBool(False)
+    # Debug: per-layer routed-expert token counts (prefill / decode) of this
+    # rank's rows, dumped under this directory when its `dump` file changes.
+    SGLANG_AMD_MEGA_EXPERT_STATS_DIR = EnvStr("")
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
     # Above 8192 tokens of context, aiter's non-static workspace is large enough

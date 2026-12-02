@@ -381,6 +381,67 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     )
 
 
+_ROUTE_COUNTS = {"small": 0, "large": 0}
+
+
+def _check_route_agreement(max_tokens: int) -> None:
+    """Debug: every EP rank must pass the same max_tokens (same route)."""
+    t = torch.tensor([max_tokens], dtype=torch.int32, device="cuda")
+    lo, hi = t.clone(), t.clone()
+    group = get_parallel().moe_ep_group.device_group
+    torch.distributed.all_reduce(lo, op=torch.distributed.ReduceOp.MIN, group=group)
+    torch.distributed.all_reduce(hi, op=torch.distributed.ReduceOp.MAX, group=group)
+    lo_i, hi_i = int(lo.item()), int(hi.item())
+    assert lo_i == hi_i, (
+        f"MegaMoE max_tokens differs across EP ranks: local={max_tokens} "
+        f"min={lo_i} max={hi_i}"
+    )
+    _ROUTE_COUNTS["small" if max_tokens <= 512 else "large"] += 1
+    n = _ROUTE_COUNTS["small"] + _ROUTE_COUNTS["large"]
+    if n % 5000 == 0:
+        logger.info("MegaMoE route check ok: %s over %d eager calls", _ROUTE_COUNTS, n)
+
+
+_EXPERT_STATS = None
+_EXPERT_STATS_SEEN = 0.0
+
+
+def _record_expert_stats(moe, forward_batch, topk_ids: torch.Tensor, experts: int):
+    """Debug: counts[stage, layer, id] of the MegaMoE-layout ids (id == experts:
+    masked). Stage 0 = extend, 1 = decode. Graph-safe (scatter_add on a resident
+    tensor); dumped when `<dir>/dump` changes (checked on eager layer calls)."""
+    import os
+
+    global _EXPERT_STATS, _EXPERT_STATS_SEEN
+    d = envs.SGLANG_AMD_MEGA_EXPERT_STATS_DIR.get()
+    layers = moe.config.num_hidden_layers + int(
+        getattr(moe.config, "num_nextn_predict_layers", 0) or 0
+    )
+    if _EXPERT_STATS is None:
+        _EXPERT_STATS = torch.zeros(
+            (2, layers, experts + 1), dtype=torch.int64, device=topk_ids.device
+        )
+    stage = 0 if (forward_batch is not None and forward_batch.forward_mode.is_extend()) else 1
+    flat = topk_ids.reshape(-1).to(torch.int64).clamp_(0, experts)
+    _EXPERT_STATS[stage, moe.layer_id].scatter_add_(
+        0, flat, torch.ones_like(flat)
+    )
+    if not get_is_capture_mode() and moe.layer_id == layers - 1:
+        try:
+            m = os.stat(os.path.join(d, "dump")).st_mtime
+        except OSError:
+            return
+        if m != _EXPERT_STATS_SEEN:
+            first = _EXPERT_STATS_SEEN == 0.0
+            _EXPERT_STATS_SEEN = m
+            if not first:
+                rank, _ = _ep_rank_world()
+                with open(os.path.join(d, "dump")) as f:
+                    label = f.read().strip() or "w"
+                torch.save(_EXPERT_STATS.cpu(), os.path.join(d, f"{label}_r{rank}.pt"))
+            _EXPERT_STATS.zero_()
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -537,6 +598,10 @@ def _run_mega_routed(
             f"Aiter MegaMoE rows on the largest EP rank {max_tokens} exceed MTPR "
             f"{selected_mtpr}"
         )
+        if envs.SGLANG_AMD_MEGA_ROUTE_CHECK.get() and not get_is_capture_mode():
+            _check_route_agreement(max_tokens)
+        if envs.SGLANG_AMD_MEGA_EXPERT_STATS_DIR.get() and num_tokens:
+            _record_expert_stats(moe, forward_batch, topk_ids, experts)
         output = mega.forward(
             x_in, topk_weights, topk_ids, max_tokens=max_tokens, slice_output=False
         )[:num_tokens]
