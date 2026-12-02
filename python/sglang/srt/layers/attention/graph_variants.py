@@ -49,9 +49,17 @@ def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariant
         get_dsa_index_topk,
         is_deepseek_dsa,
     )
+    from sglang.srt.runtime_context import get_parallel
     from sglang.srt.utils import is_hip
 
     if is_hip() and is_deepseek_dsa(hf_config):
+        # The variant is chosen per rank from its own max kv length. Under attention
+        # DP the ranks then replay different graphs (an idle rank is always sparse,
+        # a short-context rank is dense), and their captured collectives no longer
+        # pair up: decode returned garbage tokens as soon as one DP rank was idle.
+        # Capture the single full-indexer graph instead.
+        if get_parallel().attn_dp_size > 1:
+            return None
         # KPool has no dense-skip path: both variants run the full indexer.
         # Capture it once, keeping the regular DSA dense/sparse split intact.
         if get_dsa_index_kpool(hf_config) > 1:

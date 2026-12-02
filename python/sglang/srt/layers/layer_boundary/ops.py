@@ -64,6 +64,9 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.moe.utils import sum_post_experts_output
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils import is_hip
+
+_is_hip = is_hip()
 
 
 def tp_reduce_scatter(
@@ -246,11 +249,33 @@ def sum_output(
     raise ValueError(f"unsupported output sum group: {group!r}")
 
 
+def _mask_dp_pad_rows(hidden_states: torch.Tensor, forward_batch: ForwardBatch) -> None:
+    """Zero the padded rows of this DP rank's local rows before they are gathered.
+
+    On ROCm the DP-gathered MoE input holds one padded slot per attention-DP rank,
+    so the real rows are not a prefix and the router cannot mask them by count. Pad
+    rows are not refreshed during CUDA-graph replay (an idle rank replays stale or
+    NaN rows), and the aiter MoE would route them. The real count comes from
+    ``num_token_non_padded``, which the graph runner refreshes on every replay
+    (see ``_dp_tp_moe_masks_pad_rows``). Defensive: DEP8 GLM-5.3 output was correct
+    without it once the DSA graph variants were fixed [not ablated].
+    """
+    if not _is_hip or get_parallel().attn_dp_size == 1:
+        return
+    n_real = forward_batch.num_token_non_padded
+    num_rows = hidden_states.shape[0]
+    if n_real is None or num_rows == 0:
+        return
+    pad = torch.arange(num_rows, device=hidden_states.device) >= n_real
+    hidden_states.masked_fill_(pad.view(-1, *([1] * (hidden_states.dim() - 1))), 0)
+
+
 def dp_gather(
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[List[int]] = None,
 ) -> torch.Tensor:
+    _mask_dp_pad_rows(hidden_states, forward_batch)
     global_hidden_states = get_global_dp_buffer(get_parallel().tp_group)
     dp_gather_replicate(
         global_hidden_states, hidden_states, forward_batch, cp_shard_counts
@@ -263,6 +288,7 @@ def dp_gather_sum(
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[List[int]] = None,
 ) -> torch.Tensor:
+    _mask_dp_pad_rows(hidden_states, forward_batch)
     global_hidden_states = get_global_dp_buffer(get_parallel().tp_group)
     dp_gather_partial(
         global_hidden_states, hidden_states, forward_batch, cp_shard_counts
