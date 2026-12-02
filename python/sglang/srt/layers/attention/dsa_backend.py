@@ -4909,7 +4909,10 @@ class DeepseekSparseAttnBackend(
             0, num_tokens + 1, dtype=torch.int32, device=self.device
         )
         kv_last_page_lens = cu_seqlens_q
-        if kv_cache.dtype == fp8_dtype:
+        # Persistent metadata maps 64 heads fp8 to the qh16 x qseqlen4 tile and costs
+        # one kn_get_mla_metadata launch per layer; the non-persistent path runs the
+        # qh64 x qseqlen1 tile with no metadata.
+        if kv_cache.dtype == fp8_dtype and envs.SGLANG_DSA_AITER_EXTEND_PERSISTENT.get():
             aiter_persistent_kwargs = self._prepare_aiter_dsa_decode_metadata(
                 cu_seqlens_q,
                 kv_indptr,
