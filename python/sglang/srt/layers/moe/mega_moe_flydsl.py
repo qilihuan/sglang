@@ -345,33 +345,31 @@ def _recv_token_bound(num_tokens: int, ep_world: int, max_recv: int) -> int | No
     return bound if bound < max_recv else None
 
 
-def _max_rows_over_ep_ranks(local_rows: int) -> int:
+def _max_rows_over_ep_ranks(local_rows: int, forward_batch) -> int:
     """Rows of this call on the largest EP rank (graph padding counted).
 
     Every EP rank must pass the same value: it selects the MegaMoE route
-    (small_m / large_m). Under attention DP the per-rank token counts are known on
-    the host. During graph capture every DP rank captures the same padded batch.
+    (small_m / large_m) and a mismatch hangs the persistent kernels. During graph
+    capture every DP rank captures the same padded batch. Eagerly the batch carries
+    the per-rank counts under attention DP; without them take a MAX all-reduce.
     """
-    if not get_is_capture_mode():
-        counts = get_dp_global_num_tokens()
-        if counts:
-            return max(max(counts), local_rows, 1)
-    return max(local_rows, 1)
-
-
-def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
-    if not get_moe_a2a_backend().is_megamoe():
-        return False
-    if not getattr(moe.experts, "_mega_moe_weights_built", False):
-        return False
     if get_is_capture_mode():
-        return True
-    global_num_tokens = get_dp_global_num_tokens()
-    if global_num_tokens and not is_dsa_enable_prefill_cp():
-        max_tokens = max(global_num_tokens)
-    else:
-        max_tokens = hidden_states.shape[0]
-    return max_tokens <= _mtpr()
+        return max(local_rows, 1)
+    _, ep_world = _ep_rank_world()
+    counts = None
+    if forward_batch is not None:
+        counts = getattr(forward_batch, "global_num_tokens_padded_cpu", None)
+        if counts is None:
+            counts = getattr(forward_batch, "global_num_tokens_cpu", None)
+    if counts is not None and len(counts) == ep_world:
+        return max(max(counts), local_rows, 1)
+    rows = torch.tensor([local_rows], dtype=torch.int32, device="cuda")
+    torch.distributed.all_reduce(
+        rows,
+        op=torch.distributed.ReduceOp.MAX,
+        group=get_parallel().moe_ep_group.device_group,
+    )
+    return max(int(rows.item()), 1)
 
 
 def forward_mega_moe(
@@ -525,7 +523,7 @@ def _run_mega_routed(
             moe.experts._mega_w2,
             moe.experts._mega_w2_scale,
         )
-        max_tokens = _max_rows_over_ep_ranks(x_in.shape[0])
+        max_tokens = _max_rows_over_ep_ranks(x_in.shape[0], forward_batch)
         assert max_tokens <= selected_mtpr, (
             f"Aiter MegaMoE rows on the largest EP rank {max_tokens} exceed MTPR "
             f"{selected_mtpr}"
