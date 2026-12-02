@@ -4833,6 +4833,20 @@ class DeepseekSparseAttnBackend(
             q_kernel = q.view(-1, layer.tp_q_head_num, layer.head_dim)
             o_kernel = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
 
+        if (
+            envs.SGLANG_DSA_A8W8.get()
+            and kv_cache.dtype == fp8_dtype
+            and q_kernel.dtype != fp8_dtype
+            and q_kernel.shape[1] >= 16
+        ):
+            # A8W8: fp8 Q (identity scale, finite-range saturation) x fp8 KV makes
+            # aiter pick the a8w8 MLA kernel (mla_a8w8_qh64 for 64 heads).
+            from sglang.kernels.ops.quantization.saturating_fp8_cast import (
+                saturating_fp8_cast,
+            )
+
+            q_kernel = saturating_fp8_cast(q_kernel.contiguous(), fp8_dtype=fp8_dtype)
+
         q_scale = None
         kv_scale = None
         aiter_persistent_kwargs = {}
