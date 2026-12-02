@@ -100,6 +100,14 @@ def _rank_chunk_padding_loader(weight_loader, *, tp_size: int):
 # gfx950. Using the wrong layout silently corrupts the dequant scales.
 _is_gfx1250 = is_gfx1250_supported()
 
+
+def _uses_flydsl_mega_moe() -> bool:
+    """aiter MegaMoEv2 owns dispatch, GEMMs and combine for these experts."""
+    from sglang.srt.layers.moe.mega_moe import _use_amd_flydsl_mega_moe
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+    return _is_hip and get_moe_a2a_backend().is_megamoe() and _use_amd_flydsl_mega_moe()
+
 # The gfx1250 a8w4 grouped MoE kernel consumes (16,16)-preshuffled FP4 weights
 # (see aiter op_tests/test_flydsl_grouped_gemm_gfx1250.py, which always does
 # shuffle_weight(w, layout=(16,16)); the DSv4 fp8.py path shuffles the same way
@@ -907,6 +915,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         layer.w2_weight_scale = torch.nn.Parameter(w2_weight_scale, requires_grad=False)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if _uses_flydsl_mega_moe():
+            # MegaMoEv2 reads the raw [gate; up] weights and raw e8m0 scales and
+            # builds its own gate/up-interleaved preshuffle; skip Quark's shuffles.
+            assert layer.w13_weight.dtype == torch.uint8
+            assert layer.w13_weight_scale.dtype == torch.uint8
+            from sglang.srt.layers.moe.mega_moe import build_mega_moe_experts_weights
+
+            build_mega_moe_experts_weights(layer)
+            return
+
         if not getattr(self, "_owns_moe_runner", False):
             raise RuntimeError(
                 "Quark MXFP4 weight preshuffling requires an owned AITER runner."
@@ -999,6 +1017,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         self.moe_runner_config = moe_runner_config
         self._owns_moe_runner = False
+        if _uses_flydsl_mega_moe():
+            # The MoE block calls the MegaMoE adapter directly; no runner.
+            self.runner = None
+            return
         moe_runner_backend = get_moe_runner_backend()
         if moe_runner_backend.is_auto() and get_moe_a2a_backend().supports_aiter():
             moe_runner_backend = MoeRunnerBackend.AITER
@@ -1017,6 +1039,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if getattr(layer, "_mega_moe_weights_built", False):
+            raise RuntimeError(
+                "Quark MXFP4 experts are in the MegaMoE layout and cannot run the "
+                "aiter fused_moe path; the MegaMoE token budget was exceeded."
+            )
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
             AiterQuantType,

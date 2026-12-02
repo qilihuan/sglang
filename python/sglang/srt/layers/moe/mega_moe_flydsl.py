@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import functools
 import logging
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -14,12 +15,14 @@ import torch
 
 from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
-from sglang.srt.layers.dp_attention import (
-    get_dp_global_num_tokens,
-    get_is_extend_in_batch,
-)
+from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+    set_forward_context,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 
@@ -236,21 +239,82 @@ def _swap_layer_weights(mega, layer) -> None:
 
 
 def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
-    if not get_moe_a2a_backend().is_megamoe():
-        return False
-    if not getattr(moe.experts, "_mega_moe_weights_built", False):
-        return False
-    if get_is_capture_mode():
-        return True
-    global_num_tokens = get_dp_global_num_tokens()
-    if global_num_tokens and not is_dsa_enable_prefill_cp():
-        max_tokens = max(global_num_tokens)
-    else:
-        max_tokens = hidden_states.shape[0]
-    return max_tokens <= _mtpr()
+    # No fallback: once the experts are in the MegaMoE layout only MegaMoE can run
+    # them. A batch over capacity fails the assert in _run_mega_routed instead of
+    # silently running the wrong kernel.
+    return get_moe_a2a_backend().is_megamoe() and getattr(
+        moe.experts, "_mega_moe_weights_built", False
+    )
+
+
+def _replicated_rows_group(forward_batch: ForwardBatch | None):
+    """The EP group when every rank holds the same rows, else None.
+
+    Under attention CP only a prefill CP extend shards tokens; decode (and a CP
+    extend too short to shard) leaves identical rows on all CP ranks, which MegaMoE
+    must not dispatch 8 times over.
+    """
+    parallel = get_parallel()
+    if parallel.attn_cp_size <= 1 or parallel.attn_dp_size > 1:
+        return None
+    if forward_batch is not None and is_cp_active(forward_batch):
+        return None
+    assert parallel.moe_ep_size == parallel.attn_cp_size, (
+        "MegaMoE row slicing needs the EP group to equal the attention CP group"
+    )
+    return parallel.attn_cp_group
+
+
+@contextmanager
+def _local_non_padded(moe: DeepseekV2MoE, lo: int, rows: int):
+    """Bound the padded-row mask of the routing to the slice [lo, lo + rows)."""
+    total, _ = moe.topk.routing_inputs()
+    if total is None or not has_forward_context():
+        yield
+        return
+    local = (total - lo).clamp(0, rows)
+    prev = set_forward_context(
+        replace(get_forward_context(), moe_num_token_non_padded=lambda: local)
+    )
+    try:
+        yield
+    finally:
+        set_forward_context(prev)
 
 
 def forward_mega_moe(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: ForwardBatch | None = None,
+    input_ids_global: torch.Tensor | None = None,
+) -> torch.Tensor:
+    group = _replicated_rows_group(forward_batch)
+    if group is None:
+        return _forward_mega_rows(moe, hidden_states, forward_batch, input_ids_global)
+
+    # Rank r takes rows [r*k, (r+1)*k) of the replicated batch, runs MegaMoE on
+    # them, and all-gathers the k-row outputs; the shared-expert slot of rank r
+    # serves exactly its own rows, so nothing is counted twice.
+    n = hidden_states.shape[0]
+    size, rank = group.world_size, group.rank_in_group
+    k = -(-n // size)
+    lo = min(rank * k, n)
+    hi = min(lo + k, n)
+    ids = input_ids_global[lo:hi] if input_ids_global is not None else None
+    with _local_non_padded(moe, lo, hi - lo):
+        out = _forward_mega_rows(moe, hidden_states[lo:hi], forward_batch, ids)
+    if k == 0:
+        return out
+    if out.shape[0] != k:
+        padded = out.new_zeros((k, out.shape[1]))
+        padded[: out.shape[0]].copy_(out)
+        out = padded
+    gathered = out.new_empty((size * k, out.shape[1]))
+    group.all_gather_into_tensor(gathered, out)
+    return gathered[:n]
+
+
+def _forward_mega_rows(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch | None = None,

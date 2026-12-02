@@ -84,10 +84,21 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    # aiter MegaMoEv2 has no fallback once the experts are repacked: always check.
+    if _is_flydsl_mega_moe() or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
         validate_mega_moe_token_budget(server_args, model_arch)
+
+
+def _is_flydsl_mega_moe() -> bool:
+    return get_platform().is_hip and envs.SGLANG_AMD_USE_FLYDSL_MEGA_MOE.get()
+
+
+def _mega_moe_replicates_rows_over_cp(cfg) -> bool:
+    """Decode rows are identical on every attention-CP rank; the MegaMoE adapter
+    gives each rank 1/cp of them (mega_moe_flydsl.forward_mega_moe)."""
+    return cfg.attn_cp_size > 1 and not attn_dp_enabled_of(cfg)
 
 
 def mega_moe_decode_tokens_per_rank(cfg) -> int:
@@ -118,6 +129,8 @@ def flydsl_decode_tokens_per_rank(cfg) -> int | None:
     requests = cfg.max_running_requests
     if attn_dp_enabled_of(cfg):
         requests //= cfg.attn_dp_size
+    elif _mega_moe_replicates_rows_over_cp(cfg):
+        requests = -(-requests // cfg.attn_cp_size)
     tokens_per_req = 1
     if cfg.speculative_algorithm:
         tokens_per_req = max(
@@ -136,10 +149,10 @@ def validate_flydsl_decode_capacity(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.disaggregation_mode == "prefill":
         return
-    if cfg.attn_cp_size > 1:
+    if cfg.attn_cp_size > 1 and attn_dp_enabled_of(cfg):
         raise ValueError(
             "SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR is not supported with "
-            "attention context parallelism (--attn-cp-size > 1); set it to 0."
+            "attention context parallelism combined with attention DP; set it to 0."
         )
     decode_tokens = flydsl_decode_tokens_per_rank(cfg)
     if decode_tokens is None:
@@ -161,13 +174,32 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
         return
-    if get_platform().is_hip:
+    flydsl = _is_flydsl_mega_moe()
+    if get_platform().is_hip and not flydsl:
         return
 
     max_tokens_per_rank = (
-        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        envs.SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR.get()
+        if flydsl
+        else envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
-    if cfg.disaggregation_mode != "prefill":
+    if flydsl:
+        # Decode capacity (a separate DECODE_MTPR is checked above) otherwise
+        # shares the prefill capacity.
+        decode_cap = envs.SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR.get()
+        decode_tokens = flydsl_decode_tokens_per_rank(cfg)
+        if (
+            cfg.disaggregation_mode != "prefill"
+            and decode_tokens is not None
+            and not (0 < decode_cap < max_tokens_per_rank)
+            and decode_tokens > max_tokens_per_rank
+        ):
+            raise ValueError(
+                f"{model_label} with MegaMoE: the largest decode forward has "
+                f"{decode_tokens} rows per rank but "
+                f"SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR={max_tokens_per_rank}."
+            )
+    elif cfg.disaggregation_mode != "prefill":
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if max_tokens_per_rank < decode_tokens:
             raise ValueError(
@@ -239,7 +271,7 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     if max_tokens_per_rank < required_tokens_per_rank:
         raise ValueError(
             f"{model_label} with MegaMoE requires "
-            "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK to "
+            f"{'SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR' if flydsl else 'SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK'} to "
             "cover each rank's effective prefill token budget. "
             f"Current values: chunked_prefill_size="
             f"{cfg.chunked_prefill_size}, "
