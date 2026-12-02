@@ -372,6 +372,15 @@ def _max_rows_over_ep_ranks(local_rows: int, forward_batch) -> int:
     return max(int(rows.item()), 1)
 
 
+def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
+    # No fallback: once the experts are in the MegaMoE layout only MegaMoE can run
+    # them. A batch over capacity fails the assert in _run_mega_routed instead of
+    # silently running the wrong kernel.
+    return get_moe_a2a_backend().is_megamoe() and getattr(
+        moe.experts, "_mega_moe_weights_built", False
+    )
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
