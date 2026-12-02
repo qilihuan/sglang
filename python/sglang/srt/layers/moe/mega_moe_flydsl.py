@@ -426,7 +426,7 @@ def _record_expert_stats(moe, forward_batch, topk_ids: torch.Tensor, experts: in
     _EXPERT_STATS[stage, moe.layer_id].scatter_add_(
         0, flat, torch.ones_like(flat)
     )
-    if not get_is_capture_mode() and moe.layer_id == layers - 1:
+    if not get_is_capture_mode() and moe.layer_id == moe.config.num_hidden_layers - 1:
         try:
             m = os.stat(os.path.join(d, "dump")).st_mtime
         except OSError:
