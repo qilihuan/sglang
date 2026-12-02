@@ -2510,6 +2510,11 @@ class Envs:
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
     SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
     SGLANG_DSA_A8W8 = EnvBool(False)
+    # aiter DSA decode: persistent metadata (qh16 x qseqlen4 tile) vs non-persistent
+    # qh64 tile; build kv_indptr once per step; batches below MIN_BS use triton.
+    SGLANG_DSA_AITER_DECODE_PERSISTENT = EnvBool(False)
+    SGLANG_DSA_AITER_DECODE_SHARE_INDPTR = EnvBool(True)
+    SGLANG_DSA_AITER_DECODE_MIN_BS = EnvInt(0)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)

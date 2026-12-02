@@ -3530,6 +3530,16 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
             )
         elif dsa_impl == "aiter":
+            if forward_batch.batch_size < envs.SGLANG_DSA_AITER_DECODE_MIN_BS.get():
+                # Small batches: the triton split-K kernel is faster.
+                return self._forward_triton_decode(
+                    q_nope=q_nope,
+                    q_rope=q_rope,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                )
             if q_all is None or not _is_hip:
                 q_all = torch.cat([q_nope, q_rope], dim=-1)
             return self._forward_aiter(
@@ -4746,6 +4756,19 @@ class DeepseekSparseAttnBackend(
             q_kernel = q.view(-1, layer.tp_q_head_num, layer.head_dim)
             o_kernel = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
 
+        if (
+            envs.SGLANG_DSA_A8W8.get()
+            and kv_cache.dtype == fp8_dtype
+            and q_kernel.dtype != fp8_dtype
+            and q_kernel.shape[1] >= 16
+        ):
+            # A8W8 decode: fp8 Q (identity scale, saturating cast) x fp8 KV.
+            from sglang.kernels.ops.quantization.saturating_fp8_cast import (
+                saturating_fp8_cast,
+            )
+
+            q_kernel = saturating_fp8_cast(q_kernel.contiguous(), fp8_dtype=fp8_dtype)
+
         q_scale = None
         kv_scale = None
         aiter_persistent_kwargs = {}
@@ -4757,17 +4780,25 @@ class DeepseekSparseAttnBackend(
                 else self.aiter_dsa_identity_scale
             )
 
+        # kv_indptr only depends on the per-row valid-index count, which is the
+        # same in every layer of a step: build it once at the first layer (in
+        # graph mode it is captured once at the start of the graph).
         kv_indptr = self.kv_indptr
-
-        non_minus1_mask = page_table_1 != -1
-        non_minus1_counts = non_minus1_mask.sum(dim=1)
-        kv_indptr[1 : bs + 1] = torch.cumsum(non_minus1_counts, dim=0)
+        if (
+            not envs.SGLANG_DSA_AITER_DECODE_SHARE_INDPTR.get()
+            or layer.layer_id == self.token_to_kv_pool.start_layer
+        ):
+            non_minus1_counts = (page_table_1 != -1).sum(dim=1)
+            kv_indptr[1 : bs + 1] = torch.cumsum(non_minus1_counts, dim=0)
 
         kv_indices = self.kv_indices
         get_valid_kv_indices(page_table_1, kv_indptr, kv_indices, bs)
 
         kv_last_page_lens = metadata.cu_seqlens_q
-        if kv_cache.dtype == fp8_dtype:
+        # The persistent fp8 kernel for 64 heads is the qh16 x qseqlen4 tile
+        # (asm_mla.cu remaps gqa 64 -> 16) and needs per-layer metadata; the
+        # non-persistent one is the qh64 x qseqlen1 tile and needs none.
+        if kv_cache.dtype == fp8_dtype and envs.SGLANG_DSA_AITER_DECODE_PERSISTENT.get():
             aiter_persistent_kwargs = self._prepare_aiter_dsa_decode_metadata(
                 metadata.cu_seqlens_q,
                 kv_indptr,
