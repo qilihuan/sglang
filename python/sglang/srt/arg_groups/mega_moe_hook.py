@@ -90,6 +90,9 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
+    if get_platform().is_hip and envs.SGLANG_AMD_USE_FLYDSL_MEGA_MOE.get():
+        validate_flydsl_token_budget(server_args, model_arch)
+        return
     if mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
@@ -246,6 +249,35 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
         )
         rows = max(rows, draft_extend_rows)
     return rows
+
+
+def validate_flydsl_token_budget(server_args: ServerArgs, model_label: str) -> None:
+    """aiter MegaMoEv2 has no fallback once the experts are repacked: each rank's
+    prefill chunk and decode batch must fit SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR."""
+    cfg = resolving_view(server_args)
+    mtpr = envs.SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR.get()
+    if cfg.disaggregation_mode != "prefill":
+        decode_tokens = flydsl_decode_tokens_per_rank(cfg)
+        if decode_tokens is not None and decode_tokens > mtpr:
+            raise ValueError(
+                f"{model_label} with MegaMoE: the largest decode forward has "
+                f"{decode_tokens} rows per rank but "
+                f"SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR={mtpr}."
+            )
+    if cfg.disaggregation_mode == "decode":
+        return
+    chunk = cfg.chunked_prefill_size
+    if chunk is None or chunk <= 0:
+        raise ValueError(
+            f"{model_label} with MegaMoE requires a positive --chunked-prefill-size."
+        )
+    per_rank = chunk // cfg.attn_dp_size if attn_dp_enabled_of(cfg) else chunk
+    if per_rank > mtpr:
+        raise ValueError(
+            f"{model_label} with MegaMoE: a prefill chunk puts up to {per_rank} rows "
+            f"on one rank but SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR={mtpr}; raise it or "
+            "lower --chunked-prefill-size."
+        )
 
 
 def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:

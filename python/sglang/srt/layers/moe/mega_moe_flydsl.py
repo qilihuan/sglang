@@ -215,6 +215,7 @@ def _get_or_build_mega_moe(
     quant: str,
     swiglu_limit: float,
     mtpr: int,
+    state_slots: int,
 ):
     rank, world = _ep_rank_world()
     shape_key = (rank, world, model_dim, inter_dim, experts, topk, quant, swiglu_limit)
@@ -244,8 +245,20 @@ def _get_or_build_mega_moe(
             w2_scale=layer._mega_w2_scale,
             max_tok_per_rank=capacity,
             swiglu_limit=swiglu_limit,
+            # routed=True builds the fused small_m / large_m routes (when the
+            # layout is whitelisted in aiter); forward(max_tokens=...) picks one.
+            routed=True,
+            large_m_state_slots=state_slots,
         )
-        logger.info("Aiter MegaMoE: built capacity max_tok_per_rank=%d", capacity)
+        logger.info(
+            "Aiter MegaMoE: built capacity max_tok_per_rank=%d (routed, "
+            "state_slots=%d, experts=%d, topk=%d, quant=%s)",
+            capacity,
+            state_slots,
+            experts,
+            topk,
+            quant,
+        )
     return _MEGA_MOE_INSTANCE[(*shape_key, mtpr)]
 
 
@@ -332,11 +345,18 @@ def _recv_token_bound(num_tokens: int, ep_world: int, max_recv: int) -> int | No
     return bound if bound < max_recv else None
 
 
-def _swap_layer_weights(mega, layer) -> None:
-    mega._s1_w1 = layer._mega_w1
-    mega._s1_w1_scale = layer._mega_w1_scale
-    mega.w2 = layer._mega_w2
-    mega.w2_scale = layer._mega_w2_scale
+def _max_rows_over_ep_ranks(local_rows: int) -> int:
+    """Rows of this call on the largest EP rank (graph padding counted).
+
+    Every EP rank must pass the same value: it selects the MegaMoE route
+    (small_m / large_m). Under attention DP the per-rank token counts are known on
+    the host. During graph capture every DP rank captures the same padded batch.
+    """
+    if not get_is_capture_mode():
+        counts = get_dp_global_num_tokens()
+        if counts:
+            return max(max(counts), local_rows, 1)
+    return max(local_rows, 1)
 
 
 def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
@@ -493,11 +513,26 @@ def _run_mega_routed(
             quant=envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() or "a8w4",
             swiglu_limit=swiglu_limit,
             mtpr=selected_mtpr,
+            state_slots=moe.config.num_hidden_layers
+            + int(getattr(moe.config, "num_nextn_predict_layers", 0) or 0),
         )
-        _swap_layer_weights(mega, moe.experts)
-        output = mega.forward(x_in, topk_weights, topk_ids, slice_output=False)[
-            :num_tokens
-        ]
+        # One operator serves every layer: bind this layer's weights and its
+        # large_m protocol-state slot (the layer id) before the call.
+        mega.bind_layer(
+            moe.layer_id,
+            moe.experts._mega_w1,
+            moe.experts._mega_w1_scale,
+            moe.experts._mega_w2,
+            moe.experts._mega_w2_scale,
+        )
+        max_tokens = _max_rows_over_ep_ranks(x_in.shape[0])
+        assert max_tokens <= selected_mtpr, (
+            f"Aiter MegaMoE rows on the largest EP rank {max_tokens} exceed MTPR "
+            f"{selected_mtpr}"
+        )
+        output = mega.forward(
+            x_in, topk_weights, topk_ids, max_tokens=max_tokens, slice_output=False
+        )[:num_tokens]
 
     if not moe.routed_scaling_factor_fused_in_topk:
         output.mul_(moe.routed_scaling_factor)
