@@ -1325,6 +1325,10 @@ class Envs:
     # Debug: per-layer routed-expert token counts (prefill / decode) of this
     # rank's rows, dumped under this directory when its `dump` file changes.
     SGLANG_AMD_MEGA_EXPERT_STATS_DIR = EnvStr("")
+    # Debug: on the first eager call of MoE layers 3/40/77 log this rank's
+    # physical->logical expert map and compare its local mega weights with the
+    # checkpoint tensors of the mapped logical experts.
+    SGLANG_AMD_MEGA_VERIFY_PLACEMENT = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
     # Above 8192 tokens of context, aiter's non-static workspace is large enough

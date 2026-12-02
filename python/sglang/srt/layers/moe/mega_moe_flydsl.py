@@ -381,6 +381,80 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     )
 
 
+_VERIFIED_LAYERS: set = set()
+
+
+def _verify_placement(moe) -> None:
+    """Debug: is the running rank's expert placement the one in the metadata, and
+    do its mega weights equal the checkpoint's (shuffled) weights of the logical
+    experts the map assigns to the local slots?"""
+    import json
+    import os
+
+    from safetensors import safe_open
+
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    rank, world = _ep_rank_world()
+    layer = moe.layer_id
+    md = get_global_expert_location_metadata()
+    p2l = md.physical_to_logical_map_cpu[layer]
+    epr = p2l.shape[0] // world
+    local = p2l[rank * epr : (rank + 1) * epr].tolist()
+    backend = _import_aiter_megamoe()
+    root = moe.config._name_or_path
+    wmap = json.load(open(os.path.join(root, "model.safetensors.index.json")))[
+        "weight_map"
+    ]
+    handles = {}
+
+    def tensor(name):
+        f = wmap[name]
+        if f not in handles:
+            handles[f] = safe_open(os.path.join(root, f), "pt", device="cpu")
+        return handles[f].get_tensor(name)
+
+    def expected(e):
+        pre = f"model.layers.{layer}.mlp.experts.{e}."
+        w1 = torch.cat([tensor(pre + "gate_proj.weight"), tensor(pre + "up_proj.weight")], 0)
+        s1 = torch.cat(
+            [tensor(pre + "gate_proj.weight_scale"), tensor(pre + "up_proj.weight_scale")], 0
+        )
+        w2, s2 = tensor(pre + "down_proj.weight"), tensor(pre + "down_proj.weight_scale")
+        dev = moe.experts._mega_w1.device
+        out = []
+        for w, sc, gu in ((w1, s1, True), (w2, s2, False)):
+            ws = backend.shuffle_weight(w[None].to(dev), 16, gu).contiguous()
+            ss = backend.shuffle_scale(sc.to(dev).view(-1, sc.shape[-1]), 1, gu)
+            out.append((ws.view(torch.uint8).reshape(-1), ss.view(torch.uint8).reshape(-1)))
+        return out
+
+    res = []
+    for j in (0, 7, 31):
+        e = local[j]
+        (w1, s1), (w2, s2) = expected(e)
+        mw1 = moe.experts._mega_w1.reshape(epr + 1, -1)[j]
+        ms1 = moe.experts._mega_w1_scale.reshape(epr + 1, -1)[j]
+        mw2 = moe.experts._mega_w2.reshape(epr + 1, -1)[j]
+        ms2 = moe.experts._mega_w2_scale.reshape(epr + 1, -1)[j]
+        ok = (
+            torch.equal(mw1, w1) and torch.equal(ms1, s1)
+            and torch.equal(mw2, w2) and torch.equal(ms2, s2)
+        )
+        ident = rank * epr + j
+        res.append((j, e, ident, ok))
+    logger.info(
+        "MegaMoE placement check layer=%d ep_rank=%d p2l[:16]=%s local_p2l[:8]=%s "
+        "identity=%s (slot, logical, identity_logical, weights_match_checkpoint)=%s",
+        layer,
+        rank,
+        p2l[:16].tolist(),
+        local[:8],
+        local == list(range(rank * epr, (rank + 1) * epr)),
+        res,
+    )
+
+
 _ROUTE_COUNTS = {"small": 0, "large": 0}
 
 
@@ -598,6 +672,14 @@ def _run_mega_routed(
             f"Aiter MegaMoE rows on the largest EP rank {max_tokens} exceed MTPR "
             f"{selected_mtpr}"
         )
+        if (
+            envs.SGLANG_AMD_MEGA_VERIFY_PLACEMENT.get()
+            and not get_is_capture_mode()
+            and moe.layer_id in (3, 40, 77)
+            and moe.layer_id not in _VERIFIED_LAYERS
+        ):
+            _VERIFIED_LAYERS.add(moe.layer_id)
+            _verify_placement(moe)
         if envs.SGLANG_AMD_MEGA_ROUTE_CHECK.get() and not get_is_capture_mode():
             _check_route_agreement(max_tokens)
         if envs.SGLANG_AMD_MEGA_EXPERT_STATS_DIR.get() and num_tokens:
