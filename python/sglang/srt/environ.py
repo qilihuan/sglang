@@ -2515,6 +2515,8 @@ class Envs:
     SGLANG_DSA_AITER_DECODE_PERSISTENT = EnvBool(False)
     SGLANG_DSA_AITER_DECODE_SHARE_INDPTR = EnvBool(True)
     SGLANG_DSA_AITER_DECODE_MIN_BS = EnvInt(0)
+    # aiter DSA extend: persistent metadata (default) vs non-persistent qh64 tile.
+    SGLANG_DSA_AITER_EXTEND_PERSISTENT = EnvBool(True)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
