@@ -90,7 +90,7 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if get_platform().is_hip and envs.SGLANG_AMD_USE_FLYDSL_MEGA_MOE.get():
+    if get_platform().is_hip:
         validate_flydsl_token_budget(server_args, model_arch)
         return
     if mega_moe_needs_token_budget(
