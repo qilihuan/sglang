@@ -3086,6 +3086,19 @@ class DeepseekSparseAttnBackend(
                     page_table_1
                 ).to(torch.int32)
 
+        if (
+            dsa_impl == "aiter"
+            and _is_hip
+            and layer.tp_q_head_num < 16
+            and q_rope is not None
+        ):
+            # aiter asm MLA needs >= 16 q heads; its head padding and persistent
+            # metadata are sized once at init. Under prefill CP with
+            # --enable-cp-decode-attn-tp, CP extends run with all heads per rank
+            # (aiter, no padding), but non-split extends (e.g. short prompts) run
+            # in the TP layout with fewer heads: use triton for those.
+            dsa_impl = "triton"
+
         if dsa_impl == "tilelang":
             if q_rope is not None:
                 # Cat-skip, as in forward_decode: q_rope=None means the caller
