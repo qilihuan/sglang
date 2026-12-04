@@ -13,6 +13,7 @@ DOCKER_BASE="docker run --rm --name $NAME --network host --ipc host --privileged
   -v $MODEL_DIR:$MODEL_MNT -v $WT/python/sglang:/sgl-workspace/sglang/python/sglang -v $WT/rust:/sgl-workspace/sglang/rust \
   -v $SGL_CACHE:/sgl_cache -e SGLANG_CACHE_DIR=/sgl_cache -v $PYLIB:/pylib -e PYTHONPATH=/pylib $CSV_ARGS \
   -e PYTHONNOUSERSITE=1 -e SGLANG_TIMEOUT_KEEP_ALIVE=900 -e SGLANG_OPT_USE_TOPK_V2=true -e SGLANG_DSA_A8W8=1 \
+  -e SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=${ALL_CP:-1} \
   -e MORI_DISABLE_AUTO_XGMI=0 \
   -e SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=${PD_TIMEOUT:-3600} -e SGLANG_DISAGGREGATION_WAITING_TIMEOUT=${PD_TIMEOUT:-3600} \
   $XENV $XDOCKER $IMG"
