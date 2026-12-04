@@ -8,5 +8,5 @@ export IMG=${IMG:-glm53-dep8-aiter:dev}
 export SGL_CACHE=${SGL_CACHE:-$W/tmp/sgl_cache}
 export PYLIB=${PYLIB:-$W/tmp/pylib}
 export P_PORT=${P_PORT:-30001} D_PORT=${D_PORT:-30002} R_PORT=${R_PORT:-8000} BOOT_PORT=${BOOT_PORT:-8998}
-# Transfer backend: mori with XGMI-only fallback (no RDMA NIC on this host).
-export BACKEND=${BACKEND:-mori}
+# Transfer backend: mooncake (tcp+hip GPU-IPC transport, no RDMA NIC). mori XGMI fallback works but is ~10x slower here.
+export BACKEND=${BACKEND:-mooncake}
