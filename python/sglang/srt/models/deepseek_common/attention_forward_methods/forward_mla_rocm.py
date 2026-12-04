@@ -20,6 +20,8 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+from sglang.srt.layers.attention.dsa_backend import prepare_kv_for_attention
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
@@ -972,6 +974,18 @@ class DeepseekMLARocmForwardMixin:
         elif self._applies_rope_in_prepare(forward_batch):
             q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
+        # DSA prefill CP (interleave): each rank holds only its 1/C token shard.
+        # Materialize the full-sequence KV before attention (and before the cache
+        # write in core), as forward_mla.py does on CUDA. No-op unless this batch
+        # runs DSA prefill CP.
+        k_nope, k_pe = prepare_kv_for_attention(
+            self,
+            forward_batch,
+            k_nope,
+            k_pe,
+            defer_materialization=False,
+        )
+
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
         if self.dcp_size > 1:
             if self.is_dcp_mla_decode_phase(forward_batch):
@@ -1040,7 +1054,7 @@ class DeepseekMLARocmForwardMixin:
             force_rope_for_aiter_dcp_decode
             or (
                 (not self._fuse_rope_for_trtllm_mla(forward_batch))
-                and (not self._skip_rope_for_dsa_tilelang_fused())
+                and (not self._skip_rope_for_dsa_tilelang_fused(forward_batch))
                 and (not self._skip_rope_for_aiter_fused_mla())
                 and (not self._fuse_rope_for_gfx1250_mla(forward_batch))
                 and (
@@ -1073,7 +1087,10 @@ class DeepseekMLARocmForwardMixin:
         save_kv_cache = True
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
-            if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
+            if (
+                self._skip_rope_for_dsa_tilelang_fused(forward_batch)
+                and self.rotary_emb is not None
+            ):
                 if q_nope_unabsorbed is not None:
                     # prepare left the absorb to us: one kernel for the BMM,
                     # the RoPE and the KV write instead of two launches that
@@ -1425,10 +1442,18 @@ class DeepseekMLARocmForwardMixin:
         # The asm owned attention returns a natural-log LSE.
         return is_mla_dcp_lse_base_on_e(self.current_attention_backend) or asm_q8
 
-    def _skip_rope_for_dsa_tilelang_fused(self: DeepseekV2AttentionMLA) -> bool:
+    def _skip_rope_for_dsa_tilelang_fused(
+        self: DeepseekV2AttentionMLA, forward_batch: Optional[ForwardBatch] = None
+    ) -> bool:
         """
         Check if we should skip rope and use fused rope+cache path for TileLang/Triton DSA on gfx95.
+
+        Not under DSA prefill CP: the fused kernel writes the KV cache with the
+        rank-local positions / out_cache_loc, but under CP the key must first be
+        all-gathered to the full sequence (prepare_kv_for_attention).
         """
+        if forward_batch is not None and dsa_use_prefill_cp(forward_batch):
+            return False
         # The fused write targets the unsharded loc and its core path takes no LSE.
         return (
             _use_aiter_gfx95
