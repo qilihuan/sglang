@@ -4,6 +4,7 @@
 # Knobs: BACKEND, MEM (0.80), CG_BS (128), MAXREQ (512), CHUNK, NAME, D_PORT, MOE, XENV, XDOCKER.
 source $(dirname $0)/env_pd.sh
 NAME=${NAME:-glm53-pd-bringup-decode}; GPUS=${GPUS:-4,5,6,7}
+IMG=${IMG_D:-$IMG}   # megamoe needs glm53-pd-aiter:dev
 MOE=${MOE:-stock}
 MOE_ARGS="--expert-parallel-size 4"
 if [ "$MOE" = megamoe ]; then
@@ -14,7 +15,9 @@ XENV="$XENV -e SGLANG_DSA_AITER_DECODE_MIN_BS=0 -e SGLANG_DSA_AITER_EXTEND_PERSI
 DISAGG_ARGS="--disaggregation-mode decode --disaggregation-transfer-backend $BACKEND --disaggregation-bootstrap-port $BOOT_PORT"
 [ "${DISAGG:-decode}" = null ] && DISAGG_ARGS=""   # standalone DEP4 server (reference for correctness runs)
 source $(dirname $0)/docker_common.sh
-exec $DOCKER_BASE python3 -m sglang.launch_server \
+# Both containers share ipc/host namespaces and would start with the same PIDs; RCCL names its shm
+# segments by hostname+pid, so rank 0 of both roles collided ("HIP failure: invalid argument"). Shift this container's PIDs.
+exec $DOCKER_BASE bash -c 'echo 30000 > /proc/sys/kernel/ns_last_pid; exec "$@"' _ python3 -m sglang.launch_server \
   --model-path $MODEL_C --served-model-name amd/GLM-5.3-Quark-MXFP4-AttnFP8 \
   --trust-remote-code --host 0.0.0.0 --port $D_PORT --nccl-port 31100 \
   --tensor-parallel-size 4 --attn-dp-size 4 $MOE_ARGS \
